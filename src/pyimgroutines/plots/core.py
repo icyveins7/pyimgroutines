@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Callable, Iterable, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol, Union
 from PySide6 import QtWidgets
 from PySide6.QtGui import QBrush, QPen, QTextBlockFormat, QTextCursor, QColor
 import pyqtgraph as pg
@@ -17,6 +17,13 @@ from ._keybuffer import KeyBufferCoordinates
 from ._validlevelsimageitem import _ValidLevelsImageItem
 from .plotitemstate import PgPlotItemState, ViewportStateDialog
 from .customitems import EllipseItem, HistogramItem, HybridScatterItem, RestrictedScatterItem, NearestScatterPlotItem
+
+ROIScatterItem = Union[
+    pg.ScatterPlotItem,
+    pg.PlotDataItem,
+    HybridScatterItem,
+    RestrictedScatterItem,
+]
 
 def closeAllFigs():
     QApplication.closeAllWindows()
@@ -59,6 +66,7 @@ class PgPlotItem(QObject):
 
     # Custom signals
     sigROIselectionChangeFinished = Signal(np.ndarray)
+    sigROIscatterSelectionChangeFinished = Signal(object)
     sigMaskChanged = Signal(np.ndarray)
 
     def __init__(self, plotItem: pg.PlotItem, parent: PgFigure):
@@ -109,6 +117,16 @@ class PgPlotItem(QObject):
         self._roi.addScaleHandle((0, 0),(1, 1))
         self._roi.addScaleHandle((0, 1),(1, 0))
         self._roi.addScaleHandle((1, 1),(0, 0))
+        self._roiLabel = pg.TextItem(
+            "ROI",
+            color="w",
+            anchor=(0, 1),
+            fill=pg.mkBrush(0, 0, 0, 160),
+        )
+        self._roiLabel.setParentItem(self._roi)
+        self._roi.sigRegionChanged.connect(self._positionROILabel)
+        self._positionROILabel()
+        self._roiChangeFinishedScatters: dict[str, ROIScatterItem] | None = None
         self._roi.sigRegionChangeFinished.connect(self.onROIchangeFinished)
 
         self._mask = np.zeros((1, 1), dtype=np.uint8)
@@ -1367,6 +1385,9 @@ class PgPlotItem(QObject):
         # Re-render the text labels
         self._setMouseLabelTextAndPos()
 
+    def _positionROILabel(self):
+        self._roiLabel.setPos(0, self._roi.size().y())
+
     def _toggleROI(self):
         if self._roi in self.base.items:
             self.removeItem(self._roi)
@@ -1438,6 +1459,112 @@ class PgPlotItem(QObject):
         if self._roi in self.base.items:
             selection = self.getROIselectedData()
             self.sigROIselectionChangeFinished.emit(selection)
+            scatterSelection = None
+            if self._roiChangeFinishedScatters is not None:
+                scatterSelection = self.getROIselectedScatterData(
+                    self._roiChangeFinishedScatters
+                )
+                self.sigROIscatterSelectionChangeFinished.emit(scatterSelection)
+            self.updateROILabel(selection, scatterSelection)
+
+    def updateROILabel(
+        self,
+        imageSelection: np.ndarray | None,
+        scatterSelection: dict[str, np.ndarray] | None,
+    ) -> None:
+        """
+        Set the ROI label using the default scatter-count format.
+
+        IMPORTANT: This is a default implementation; users should override
+        this method to customize the label.
+
+        The default intentionally ignores ``imageSelection`` and displays the
+        number of selected points for each named scatter as
+        ``ROI: <count>(<name>) / ...``.
+        """
+        counts = (
+            []
+            if scatterSelection is None
+            else [
+                f"{points.shape[0]}({name})"
+                for name, points in scatterSelection.items()
+            ]
+        )
+        label = f"ROI: {' / '.join(counts)}" if counts else "ROI"
+        self._roiLabel.setText(label)
+
+    def configureOnROIchangeFinishedScatters(
+        self,
+        items: Mapping[str, ROIScatterItem] | None,
+    ) -> None:
+        """
+        Set the scatter items queried when ROI selection changes finish.
+
+        Pass None to disable automatic scatter selection. The items must be
+        pyqtgraph ScatterPlotItems or PlotDataItems, or this library's
+        HybridScatterItem and RestrictedScatterItem controllers. Mapping keys
+        are string labels used to identify each selection in the emitted data.
+        """
+        if items is None:
+            self._roiChangeFinishedScatters = None
+            return
+        if any(not isinstance(name, str) for name in items):
+            raise TypeError("Scatter item names must be strings")
+        self._roiChangeFinishedScatters = dict(items)
+
+    def getROIselectedScatterData(
+        self,
+        items: Mapping[str, ROIScatterItem],
+        roi: pg.ROI | None = None,
+    ) -> dict[str, np.ndarray]:
+        """
+        Return the selected coordinates from each scatter item.
+
+        The result maps each string label in ``items`` to an ``(N, 2)`` array
+        of ``(x, y)`` coordinates inside the ROI. Hybrid and restricted scatter
+        controllers are queried against their full source points, not only
+        visible tiles.
+        """
+        if roi is None:
+            roi = self._roi
+        if any(not isinstance(name, str) for name in items):
+            raise TypeError("Scatter item names must be strings")
+
+        roiPos = roi.pos()
+        roiSize = roi.size()
+        xMin, yMin = roiPos.x(), roiPos.y()
+        xMax, yMax = xMin + roiSize.x(), yMin + roiSize.y()
+        selections = {}
+
+        for name, item in items.items():
+            if isinstance(item, (HybridScatterItem, RestrictedScatterItem)):
+                points = np.asarray(item.grid.point_buffer)
+                if points.ndim != 2 or points.shape[1] != 2:
+                    raise ValueError("Scatter source points must have shape (N, 2)")
+                x, y = points[:, 0], points[:, 1]
+            elif isinstance(item, pg.ScatterPlotItem):
+                x, y = item.data["x"], item.data["y"]
+            elif isinstance(item, pg.PlotDataItem):
+                x, y = item.getData()
+                if x is None or y is None:
+                    x = y = np.empty(0)
+            else:
+                raise TypeError(
+                    "Unsupported scatter item type: "
+                    f"{type(item).__name__}"
+                )
+
+            x = np.asarray(x)
+            y = np.asarray(y)
+            if x.shape != y.shape:
+                raise ValueError("Scatter x and y coordinates must have matching shapes")
+            inside = (
+                (x >= xMin) & (x <= xMax)
+                & (y >= yMin) & (y <= yMax)
+            )
+            selections[name] = np.column_stack((x[inside], y[inside]))
+
+        return selections
 
     def setMaskFromLinearRegionItem(self, item: pg.LinearRegionItem):
         # TODO: maybe make a custom MaskItem
