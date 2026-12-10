@@ -25,28 +25,45 @@ class PgPlotItemStateTests(unittest.TestCase):
 
         self.assertEqual(
             tuple(field.name for field in fields(PgPlotItemState)),
-            ("version", "xlims", "ylims", "colorbar_levels", "image_annotations"),
+            (
+                "version", "xlims", "ylims", "colorbar_levels",
+                "image_annotations", "roi_state",
+            ),
         )
         self.assertEqual(
             base64.urlsafe_b64decode(encoded),
-            struct.pack("!I4dB2d", 2, 1.25, 2.5, -3.75, 4.125, 1, 0.5, 4.5),
+            struct.pack("!I4dB2d", 3, 1.25, 2.5, -3.75, 4.125, 1, 0.5, 4.5),
         )
         self.assertEqual(len(encoded), 72)
-        self.assertEqual(state.version, 2)
+        self.assertEqual(state.version, 3)
         self.assertEqual(PgPlotItemState.from_base64(encoded), state)
 
     def test_viewport_only_and_legacy_codes(self):
         """Optional fields may be absent, and existing v1 codes still apply."""
-        viewport = struct.pack("!I4d", 2, 1.25, 2.5, -3.75, 4.125)
+        viewport = struct.pack("!I4d", 3, 1.25, 2.5, -3.75, 4.125)
         state = PgPlotItemState((1.25, 2.5), (-3.75, 4.125))
         self.assertEqual(base64.urlsafe_b64decode(state.to_base64()), viewport)
         self.assertEqual(PgPlotItemState.from_base64(state.to_base64()), state)
         legacy = base64.urlsafe_b64encode(struct.pack("!I4d", 1, 1.25, 2.5, -3.75, 4.125))
         self.assertEqual(PgPlotItemState.from_base64(legacy.decode("ascii")), state)
 
+    def test_version2_codes_remain_readable_and_skip_roi_code(self):
+        """Version 2 retains its fields while treating v3's ROI code as unknown."""
+        prefix = struct.pack("!I4d", 2, 0, 10, 1, 11)
+        levels = struct.pack("!B2d", 1, 2, 3)
+        annotations = struct.pack("!BH2I", 2, 1, 4, 5)
+        roi_payload = struct.pack("!B4d", 1, 0, 0, 1, 1)
+        roi = struct.pack("!BH", 3, len(roi_payload)) + roi_payload
+        encoded = base64.urlsafe_b64encode(prefix + levels + annotations + roi)
+
+        self.assertEqual(
+            PgPlotItemState.from_base64(encoded.decode("ascii")),
+            PgPlotItemState((0, 10), (1, 11), (2, 3), ((4, 5),)),
+        )
+
     def test_unknown_fields_are_skipped(self):
         """Retired or future codes do not prevent reading recognized fields."""
-        viewport = struct.pack("!I4d", 2, 1, 2, 3, 4)
+        viewport = struct.pack("!I4d", 3, 1, 2, 3, 4)
         unknown = struct.pack("!BH3s", 99, 3, b"old")
         levels = struct.pack("!B2d", 1, -2, 7)
         encoded = base64.urlsafe_b64encode(viewport + unknown + levels + unknown).decode("ascii")
@@ -57,7 +74,7 @@ class PgPlotItemStateTests(unittest.TestCase):
 
     def test_malformed_fields_are_rejected(self):
         """Truncation, invalid lengths, duplicates, and invalid levels fail."""
-        viewport = struct.pack("!I4d", 2, 1, 2, 3, 4)
+        viewport = struct.pack("!I4d", 3, 1, 2, 3, 4)
         levels = struct.pack("!B2d", 1, 0, 1)
         for payload in (
             viewport + b"\x01" + struct.pack("!d", 0),
@@ -84,7 +101,7 @@ class PgPlotItemStateTests(unittest.TestCase):
         data = base64.urlsafe_b64decode(state.to_base64())
         self.assertEqual(
             data,
-            struct.pack("!I4dBH6I", 2, 0, 10, 0, 10, 2, 3, 0, 1, 5, 6, 10, 10),
+            struct.pack("!I4dBH6I", 3, 0, 10, 0, 10, 2, 3, 0, 1, 5, 6, 10, 10),
         )
         self.assertEqual(len(data), 36 + 3 + 3 * 8)
         self.assertEqual(PgPlotItemState.from_base64(state.to_base64()), state)
@@ -99,7 +116,7 @@ class PgPlotItemStateTests(unittest.TestCase):
 
     def test_image_annotations_coexist_with_other_fields(self):
         """Code 2 can follow code 1 and be surrounded by unknown fields."""
-        prefix = struct.pack("!I4d", 2, 0, 1, 0, 1)
+        prefix = struct.pack("!I4d", 3, 0, 1, 0, 1)
         unknown = struct.pack("!BH3s", 99, 3, b"old")
         levels = struct.pack("!B2d", 1, 2, 3)
         points = struct.pack("!BH2I", 2, 1, 4, 5)
@@ -108,6 +125,71 @@ class PgPlotItemStateTests(unittest.TestCase):
             PgPlotItemState.from_base64(encoded.decode("ascii")),
             PgPlotItemState((0, 1), (0, 1), (2, 3), ((4, 5),)),
         )
+
+    def test_roi_state_is_length_prefixed_and_round_trips(self):
+        """Code 3 stores visibility and the ROI's position and size."""
+        roi_state = (True, (-1.25, 2.5), (3.75, 4.5))
+        state = PgPlotItemState((0, 10), (0, 20), roi_state=roi_state)
+        payload = struct.pack("!B4d", 1, -1.25, 2.5, 3.75, 4.5)
+        expected = (
+            struct.pack("!I4d", 3, 0, 10, 0, 20)
+            + struct.pack("!BH", 3, len(payload))
+            + payload
+        )
+
+        encoded = state.to_base64()
+        self.assertEqual(base64.urlsafe_b64decode(encoded), expected)
+        self.assertEqual(PgPlotItemState.from_base64(encoded), state)
+
+        hidden = PgPlotItemState((0, 10), (0, 20), roi_state=(
+            False, (1.0, 2.0), (3.0, 4.0),
+        ))
+        self.assertEqual(PgPlotItemState.from_base64(hidden.to_base64()), hidden)
+        self.assertIsNone(PgPlotItemState((0, 10), (0, 20)).roi_state)
+
+    def test_roi_state_coexists_with_other_fields_and_unknown_fields(self):
+        """ROI code 3 is independently skippable and composes with other fields."""
+        prefix = struct.pack("!I4d", 3, 0, 1, 0, 1)
+        unknown = struct.pack("!BH3s", 99, 3, b"old")
+        levels = struct.pack("!B2d", 1, 2, 3)
+        roi_payload = struct.pack("!B4d", 0, -1, 2, 3, 4)
+        roi = struct.pack("!BH", 3, len(roi_payload)) + roi_payload
+        encoded = base64.urlsafe_b64encode(prefix + unknown + roi + levels + unknown)
+
+        self.assertEqual(
+            PgPlotItemState.from_base64(encoded.decode("ascii")),
+            PgPlotItemState((0, 1), (0, 1), (2, 3), roi_state=(
+                False, (-1, 2), (3, 4),
+            )),
+        )
+
+    def test_invalid_roi_states_are_rejected(self):
+        """ROI state requires a boolean flag, finite position, and positive size."""
+        for roi_state in (
+            (1, (0, 0), (1, 1)),
+            (True, (math.inf, 0), (1, 1)),
+            (True, (0, 0), (0, 1)),
+            (True, (0, 0), (1, -1)),
+            (True, (0, 0), (1,)),
+        ):
+            with self.subTest(roi_state=roi_state), self.assertRaises(ValueError):
+                PgPlotItemState((0, 1), (0, 1), roi_state=roi_state)
+
+    def test_malformed_roi_state_fields_are_rejected(self):
+        """Reject invalid framing, invalid visibility, and duplicate ROI fields."""
+        prefix = struct.pack("!I4d", 3, 0, 1, 0, 1)
+        valid_payload = struct.pack("!B4d", 1, 0, 0, 1, 1)
+        valid_roi = struct.pack("!BH", 3, len(valid_payload)) + valid_payload
+        invalid_visibility = struct.pack("!B4d", 2, 0, 0, 1, 1)
+        invalid_roi = struct.pack("!BH", 3, len(invalid_visibility)) + invalid_visibility
+        for data in (
+            prefix + struct.pack("!BH", 3, len(valid_payload)) + valid_payload[:-1],
+            prefix + struct.pack("!BH", 3, 0),
+            prefix + invalid_roi,
+            prefix + valid_roi + valid_roi,
+        ):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                PgPlotItemState.from_base64(base64.urlsafe_b64encode(data).decode("ascii"))
 
     def test_invalid_image_annotations_are_rejected(self):
         """Reject invalid counts, indices, truncation, and duplicate code 2."""
@@ -147,7 +229,7 @@ class PgPlotItemStateTests(unittest.TestCase):
 
     def test_unknown_version_is_rejected(self):
         """A reader never guesses how to interpret another version's layout."""
-        for version in (0, 3):
+        for version in (0, 4):
             encoded = base64.urlsafe_b64encode(
                 struct.pack("!I4d", version, 0, 1, 2, 3)
             ).decode("ascii")
@@ -175,7 +257,10 @@ class ViewportDialogTests(unittest.TestCase):
 
             first_before = first.viewRange()
             second_before = PgPlotItemState.from_plot_item(second)
-            expected = PgPlotItemState((100, 110), (-5, 5), (3, 7), ((1, 0),))
+            expected = PgPlotItemState(
+                (100, 110), (-5, 5), (3, 7), ((1, 0),),
+                (True, (0, 0), (1, 1)),
+            )
             observed = {}
 
             def interact():
@@ -215,6 +300,7 @@ class ViewportDialogTests(unittest.TestCase):
             figure.plt.image(np.arange(4).reshape(2, 2))
             figure.plt.annotate((0, 1))
             figure.plt.cbar.setLevels((1, 2))
+            roi_state = PgPlotItemState.from_plot_item(figure.plt).roi_state
             legacy = struct.pack("!I4d", 1, 10, 20, 30, 40)
             state = PgPlotItemState.from_base64(
                 base64.urlsafe_b64encode(legacy).decode("ascii")
@@ -222,22 +308,100 @@ class ViewportDialogTests(unittest.TestCase):
             state.apply_to_plot_item(figure.plt)
             self.assertEqual(figure.plt.cbar.levels(), (1, 2))
             self.assertEqual(PgPlotItemState.from_plot_item(figure.plt), PgPlotItemState(
-                (10, 20), (30, 40), (1, 2), ((0, 1),),
+                (10, 20), (30, 40), (1, 2), ((0, 1),), roi_state,
             ))
         finally:
             figure.dispose()
 
     def test_plot_without_colorbar_omits_levels(self):
-        """A plot with no displayed colorbar carries only viewport bounds."""
+        """A plot without a colorbar still captures empty annotations and its ROI."""
         figure = PgFigure()
         try:
             figure.plt.image(np.arange(4).reshape(2, 2), colorbar=False)
             state = PgPlotItemState.from_plot_item(figure.plt)
             self.assertIsNone(state.colorbar_levels)
             self.assertEqual(state.image_annotations, ())
-            self.assertEqual(len(base64.urlsafe_b64decode(state.to_base64())), 39)
+            self.assertFalse(state.roi_state[0])
+            self.assertEqual(len(base64.urlsafe_b64decode(state.to_base64())), 75)
             PgPlotItemState((10, 20), (30, 40), (1, 2)).apply_to_plot_item(figure.plt)
             self.assertEqual(figure.plt.cbar.levels(), (0, 1))
+        finally:
+            figure.dispose()
+
+    def test_roi_restore_adds_then_updates_the_existing_roi_and_notifies_once(self):
+        """Restores reuse the plot's ROI object and invoke its completion hook once."""
+        figure = PgFigure()
+        try:
+            plot = figure.plt
+            plot.image(np.arange(64).reshape(8, 8))
+            roi = plot.roi
+            emitted = []
+            plot.sigROIselectionChangeFinished.connect(emitted.append)
+
+            first_state = PgPlotItemState(
+                (0, 8), (0, 8), roi_state=(True, (1, 1), (2, 2)),
+            )
+            with patch.object(
+                plot, "onROIchangeFinished", wraps=plot.onROIchangeFinished,
+            ) as finished:
+                first_state.apply_to_plot_item(plot)
+                finished.assert_called_once_with()
+            self.assertIs(plot.roi, roi)
+            self.assertIn(roi, plot.base.items)
+            self.assertEqual((roi.pos().x(), roi.pos().y()), (1, 1))
+            self.assertEqual((roi.size().x(), roi.size().y()), (2, 2))
+            self.assertEqual(len(emitted), 1)
+
+            second_state = PgPlotItemState(
+                (0, 8), (0, 8), roi_state=(True, (3, 2), (1, 3)),
+            )
+            with patch.object(
+                plot, "onROIchangeFinished", wraps=plot.onROIchangeFinished,
+            ) as finished:
+                second_state.apply_to_plot_item(plot)
+                finished.assert_called_once_with()
+            self.assertIs(plot.roi, roi)
+            self.assertIn(roi, plot.base.items)
+            self.assertEqual((roi.pos().x(), roi.pos().y()), (3, 2))
+            self.assertEqual((roi.size().x(), roi.size().y()), (1, 3))
+            self.assertEqual(len(emitted), 2)
+
+            hidden_state = PgPlotItemState(
+                (0, 8), (0, 8), roi_state=(False, (4, 3), (2, 1)),
+            )
+            with patch.object(
+                plot, "onROIchangeFinished", wraps=plot.onROIchangeFinished,
+            ) as finished:
+                hidden_state.apply_to_plot_item(plot)
+                finished.assert_called_once_with()
+            self.assertNotIn(roi, plot.base.items)
+            self.assertEqual((roi.pos().x(), roi.pos().y()), (4, 3))
+            self.assertEqual((roi.size().x(), roi.size().y()), (2, 1))
+            # The existing completion handler intentionally emits only for a visible ROI.
+            self.assertEqual(len(emitted), 2)
+        finally:
+            figure.dispose()
+
+    def test_state_without_roi_field_leaves_target_roi_unchanged(self):
+        """Legacy or partial state codes do not alter an existing ROI."""
+        figure = PgFigure()
+        try:
+            plot = figure.plt
+            plot.image(np.arange(64).reshape(8, 8))
+            plot._setROIState(True, (1, 2), (3, 4))
+            roi = plot.roi
+            before = (
+                (roi.pos().x(), roi.pos().y()),
+                (roi.size().x(), roi.size().y()),
+            )
+
+            PgPlotItemState((10, 20), (30, 40)).apply_to_plot_item(plot)
+
+            self.assertIn(roi, plot.base.items)
+            self.assertEqual(
+                ((roi.pos().x(), roi.pos().y()), (roi.size().x(), roi.size().y())),
+                before,
+            )
         finally:
             figure.dispose()
 

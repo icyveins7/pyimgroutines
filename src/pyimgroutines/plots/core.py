@@ -1388,9 +1388,33 @@ class PgPlotItem(QObject):
     def _positionROILabel(self):
         self._roiLabel.setPos(0, self._roi.size().y())
 
+    def _setROIState(
+        self,
+        visible: bool,
+        pos: tuple[float, float] | None = None,
+        size: tuple[float, float] | None = None,
+    ):
+        """Set ROI geometry/visibility and notify selection listeners once."""
+        if (pos is None) != (size is None):
+            raise ValueError("ROI position and size must be provided together.")
+        if pos is not None and size is not None:
+            self._roi.setPos(pos, update=False)
+            self._roi.setSize(size, update=False)
+
+        isAdded = self._roi in self.base.items
+        if visible and not isAdded:
+            self.addItem(self._roi)
+        elif not visible and isAdded:
+            self.removeItem(self._roi)
+
+        if pos is not None:
+            # Batch geometry updates, then notify downstream listeners once.
+            self._roi.stateChanged(finish=False)
+        self.onROIchangeFinished()
+
     def _toggleROI(self):
         if self._roi in self.base.items:
-            self.removeItem(self._roi)
+            self._setROIState(False)
         else:
             viewrangeX, viewrangeY = self.viewRange()
             centre = np.array([
@@ -1398,10 +1422,7 @@ class PgPlotItem(QObject):
             ])
             wh = np.array([
                 (viewrangeX[1]-viewrangeX[0])/2, (viewrangeY[1]-viewrangeY[0])/2])
-            self._roi.setPos(centre-wh/2)
-            self._roi.setSize(wh)
-            self.addItem(self._roi)
-        self.onROIchangeFinished() # trigger explicitly for both show/hide
+            self._setROIState(True, tuple(centre-wh/2), tuple(wh))
 
     def getROIselectedData(self, roi: pg.ROI | None = None) -> np.ndarray | None:
         """
@@ -2011,7 +2032,7 @@ class PgFigure(QMainWindow):
         helpbox.setWindowTitle("Hotkeys")
         helpText = """
 h: Show this help window
-p: Copy or set the hovered subplot's viewport state
+p: Copy or set the hovered subplot's plot state (viewport, ROI, etc.)
 v: Rotate cursor's text modes (position / data / none)
 c: Toggle cursor text colour
 l: Toggle magnetized cursor locks

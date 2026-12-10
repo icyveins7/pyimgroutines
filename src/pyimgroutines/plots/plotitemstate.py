@@ -3,11 +3,12 @@
 Version 1 uses ``!I4d``: version, xmin, xmax, ymin, ymax. Version 2 keeps
 that required prefix and adds optional fields by code. Code 1 contains ``!2d``
 colorbar levels directly after its one-byte code. Code 2 contains a ``!H``
-point count followed by that many ``!II`` image row/column pairs. Other codes
-use ``!H`` byte length followed by their payload, allowing unknown codes to
-be skipped. Known codes with special framing must remain recognizable even if
-retired, and field codes must not be reused. The bytes are URL-safe Base64.
-Version 1 codes remain readable, without optional fields.
+point count followed by that many ``!II`` image row/column pairs. Version 3
+adds code 3, which contains the ROI visibility flag and position/size as
+``!B4d``. Other codes use ``!H`` byte length followed by their payload,
+allowing unknown codes to be skipped. Known codes with special framing must
+remain recognizable even if retired, and field codes must not be reused. The
+bytes are URL-safe Base64. Version 1 and 2 codes remain readable.
 """
 
 from __future__ import annotations
@@ -38,21 +39,24 @@ class PgPlotItemState:
     - ylims (added in v1): (minimum, maximum) y-axis limits
     - colorbar_levels (added in v2): optional (minimum, maximum) colorbar levels
     - image_annotations (added in v2): optional image (row, col) indices
+    - roi_state (added in v3): optional visibility, position, and size
     """
 
     _COLORBAR_LEVELS_CODE = 1
     _IMAGE_ANNOTATIONS_CODE = 2
+    _ROI_STATE_CODE = 3
 
     # State fields appear in the same order as their serialized values.
-    version: int = field(default=2, init=False)
+    version: int = field(default=3, init=False)
     xlims: tuple[float, float]
     ylims: tuple[float, float]
     colorbar_levels: tuple[float, float] | None = None
     image_annotations: tuple[tuple[int, int], ...] | None = None
+    roi_state: tuple[bool, tuple[float, float], tuple[float, float]] | None = None
 
     def __post_init__(self):
         """Reject unsupported formats and limits that cannot describe a viewport."""
-        if self.version != 2:
+        if self.version != 3:
             raise ValueError(f"Unsupported viewport state version: {self.version}.")
         if (len(self.xlims) != 2 or len(self.ylims) != 2
                 or not all(isfinite(value) for value in (*self.xlims, *self.ylims))
@@ -71,10 +75,28 @@ class PgPlotItemState:
                          or not 0 <= index <= 0xFFFFFFFF for index in point
                      ) for point in self.image_annotations))):
             raise ValueError("Image annotations must contain at most 65535 u32 row/column pairs.")
+        if self.roi_state is not None:
+            try:
+                visible, pos, size = self.roi_state
+                valid_roi = (
+                    isinstance(visible, bool)
+                    and len(pos) == 2
+                    and len(size) == 2
+                    and all(isfinite(value) for value in (*pos, *size))
+                    and size[0] > 0
+                    and size[1] > 0
+                )
+            except (TypeError, ValueError):
+                valid_roi = False
+            if not valid_roi:
+                raise ValueError(
+                    "ROI state must contain a visibility flag, finite position, "
+                    "and positive finite size."
+                )
 
     @classmethod
     def from_plot_item(cls, plot: PgPlotItem) -> PgPlotItemState:
-        """Capture the viewport, colorbar, and image annotations in ``plot``."""
+        """Capture the viewport, colorbar, image annotations, and ROI in ``plot``."""
         xlims, ylims = plot.viewRange()
         levels = tuple(plot.cbar.levels()) if plot.cbar.scene() is not None else None
         annotations = None
@@ -83,10 +105,16 @@ class PgPlotItemState:
                 key for key in plot._annotations
                 if isinstance(key[0], int) and isinstance(key[1], int)
             ))
-        return cls(tuple(xlims), tuple(ylims), levels, annotations)
+        roi = plot.roi
+        roi_state = (
+            roi in plot.base.items,
+            (float(roi.pos().x()), float(roi.pos().y())),
+            (float(roi.size().x()), float(roi.size().y())),
+        )
+        return cls(tuple(xlims), tuple(ylims), levels, annotations, roi_state)
 
     def apply_to_plot_item(self, plot: PgPlotItem) -> None:
-        """Set ``plot`` to these limits and optional colorbar/annotations.
+        """Set ``plot`` to these limits and optional colorbar/annotations/ROI.
 
         Axis limits are applied without padding. Pyqtgraph may still adjust
         them for linked axes or a locked aspect ratio.
@@ -105,6 +133,9 @@ class PgPlotItemState:
                     plot.removeAnnotation(key)
             for point in self.image_annotations:
                 plot.annotate(point)
+        if self.roi_state is not None:
+            visible, pos, size = self.roi_state
+            plot._setROIState(visible, pos, size)
 
     def to_base64(self) -> str:
         """Encode the required viewport and optional fields as URL-safe Base64."""
@@ -122,11 +153,15 @@ class PgPlotItemState:
             # 4 * ceil((39 + 8*N) / 3) ASCII bytes (52 bytes when N=0).
             data += struct.pack("!BH", self._IMAGE_ANNOTATIONS_CODE, len(self.image_annotations))
             data += np.asarray(self.image_annotations, dtype=">u4").tobytes()
+        if self.roi_state is not None:
+            visible, pos, size = self.roi_state
+            payload = struct.pack("!B4d", int(visible), *pos, *size)
+            data += struct.pack("!BH", self._ROI_STATE_CODE, len(payload)) + payload
         return base64.urlsafe_b64encode(data).decode("ascii")
 
     @classmethod
     def from_base64(cls, text: str) -> PgPlotItemState:
-        """Decode v1 or v2 codes, skipping unrecognized optional fields."""
+        """Decode v1, v2, or v3 codes, skipping unrecognized optional fields."""
         try:
             data = base64.b64decode(text.strip(), altchars=b"-_", validate=True)
         except (ValueError, binascii.Error) as exc:
@@ -136,7 +171,7 @@ class PgPlotItemState:
         if len(data) < struct.calcsize("!I"):
             raise ValueError("Viewport state must start with a 32-bit version.")
         (version,) = struct.unpack_from("!I", data)
-        if version not in (1, 2):
+        if version not in (1, 2, 3):
             raise ValueError(f"Unsupported viewport state version: {version}.")
         header_size = struct.calcsize("!I4d")
         if len(data) < header_size:
@@ -148,6 +183,7 @@ class PgPlotItemState:
         _, xmin, xmax, ymin, ymax = struct.unpack_from("!I4d", data)
         colorbar_levels = None
         image_annotations = None
+        roi_state = None
         offset = header_size
         while offset < len(data):
             code = data[offset]
@@ -175,6 +211,19 @@ class PgPlotItemState:
                     for i in range(count)
                 )
                 offset += count * struct.calcsize("!II")
+            elif code == cls._ROI_STATE_CODE and version == 3:
+                if roi_state is not None or len(data) - offset < struct.calcsize("!H"):
+                    raise ValueError("Invalid ROI state field.")
+                (length,) = struct.unpack_from("!H", data, offset)
+                offset += struct.calcsize("!H")
+                roi_payload_size = struct.calcsize("!B4d")
+                if length != roi_payload_size or length > len(data) - offset:
+                    raise ValueError("Invalid ROI state field length.")
+                visible, x, y, width, height = struct.unpack_from("!B4d", data, offset)
+                if visible not in (0, 1):
+                    raise ValueError("Invalid ROI visibility flag.")
+                roi_state = (bool(visible), (x, y), (width, height))
+                offset += length
             else:
                 if len(data) - offset < struct.calcsize("!H"):
                     raise ValueError("Incomplete viewport state field header.")
@@ -183,21 +232,21 @@ class PgPlotItemState:
                 if length > len(data) - offset:
                     raise ValueError("Incomplete viewport state field payload.")
                 offset += length
-        return cls((xmin, xmax), (ymin, ymax), colorbar_levels, image_annotations)
+        return cls((xmin, xmax), (ymin, ymax), colorbar_levels, image_annotations, roi_state)
 
 
 class ViewportStateDialog(QDialog):
-    """Let a user copy one plot's viewport code or paste another to apply it.
+    """Let a user copy one plot's state code or paste another to apply it.
 
     The figure supplies the currently hovered plot when the P hotkey is pressed.
     The dialog intentionally has only a text field and a Set button.
     """
 
     def __init__(self, plot: PgPlotItem, parent: PgFigure):
-        """Prefill the dialog with ``plot``'s current viewport code."""
+        """Prefill the dialog with ``plot``'s current state code."""
         super().__init__(parent)
         self._plot = plot
-        self.setWindowTitle("Viewport state")
+        self.setWindowTitle("Plot state")
         layout = QVBoxLayout(self)
         self.lineEdit = QLineEdit(PgPlotItemState.from_plot_item(plot).to_base64())
         self.lineEdit.setMinimumWidth(400)
@@ -221,6 +270,6 @@ class ViewportStateDialog(QDialog):
             state = PgPlotItemState.from_base64(self.lineEdit.text())
             state.apply_to_plot_item(self._plot)
         except ValueError as exc:
-            QMessageBox.warning(self, "Invalid viewport state", str(exc))
+            QMessageBox.warning(self, "Invalid plot state", str(exc))
             return
         self.accept()

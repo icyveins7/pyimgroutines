@@ -85,6 +85,7 @@ fig.plt.circles(np.array([[10, 20, 5]]), pen=pg.mkPen("b"))
 | `L` | Toggle magnetized (pixel-locked) cursor |
 | `A` | Toggle aspect ratio lock |
 | `I` | Toggle image visibility |
+| `P` | Copy or restore plot state (viewport, ROI, colorbar, annotations) |
 | `R` | Toggle ROI selection box |
 | `T` | Toggle targeting crosshair |
 | `O` | Toggle measure line |
