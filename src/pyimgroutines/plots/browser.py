@@ -105,6 +105,10 @@ class PgFigureBrowser(QMainWindow):
         Optional Qt parent for the browser window.
     multiFig : bool
         Whether figures from multiple entries may remain open simultaneously.
+    showImageInfo : bool
+        Whether to append loaded image dtype and dimensions to each entry's
+        list label in ``(dtype, rows x cols)`` format once its figure is
+        constructed.
     """
 
     # Notify callers when a new figure becomes active or the active figure is removed.
@@ -119,6 +123,7 @@ class PgFigureBrowser(QMainWindow):
         title: str = "PgFigure Browser",
         parent: QWidget | None = None,
         multiFig: bool = False,
+        showImageInfo: bool = False,
     ) -> None:
         """Create an empty browser window and optionally populate its figure list."""
         # A QApplication must exist before any browser widgets are constructed.
@@ -133,6 +138,7 @@ class PgFigureBrowser(QMainWindow):
 
         # The browser keeps the sole library-owned references to its open figures.
         self._multiFig = multiFig
+        self._showImageInfo = showImageInfo
         self._openFigures: dict[int, PgFigure] = {}
         self._currentIndex: int | None = None
 
@@ -331,7 +337,7 @@ class PgFigureBrowser(QMainWindow):
             existingFigure.show()
             existingFigure.raise_()
             existingFigure.activateWindow()
-            self.statusBar().showMessage(entry.label)
+            self.statusBar().showMessage(self._listWidget.item(index).text())
             if changed:
                 self.sigCurrentFigureChanged.emit(existingFigure)
             return
@@ -367,11 +373,12 @@ class PgFigureBrowser(QMainWindow):
             self._openFigures[index] = figure
             figure.installEventFilter(self)
             self._currentIndex = index
+            self._updateEntryLabel(index, figure)
             figure.show()
             self._updateMemoryLabel()
 
             # Publish the newly active figure only after it has been fully configured.
-            self.statusBar().showMessage(entry.label)
+            self.statusBar().showMessage(self._listWidget.item(index).text())
             self.sigCurrentFigureChanged.emit(figure)
         except Exception as error:
             # A figure created before a later setup failure must not remain resident.
@@ -408,6 +415,20 @@ class PgFigureBrowser(QMainWindow):
         self._updateMemoryLabel()
         if wasCurrent:
             self.sigCurrentFigureChanged.emit(None)
+
+    def _updateEntryLabel(self, index: int, figure: PgFigure) -> None:
+        """Append image dtype and dimensions to the list label when enabled."""
+        if not self._showImageInfo:
+            return
+        imageInfo = [
+            f"{plt.imgData.dtype}, {' x '.join(str(dim) for dim in plt.imgData.shape)}"
+            for plt in figure.plts.flat
+            if plt.im is not None
+        ]
+        if not imageInfo:
+            return
+        label = f"{self._entries[index].label} ({'; '.join(imageInfo)})"
+        self._listWidget.item(index).setText(label)
 
     def _updateMemoryLabel(self) -> None:
         current, _ = tracemalloc.get_traced_memory()

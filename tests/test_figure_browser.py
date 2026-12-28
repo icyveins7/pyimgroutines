@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -316,6 +317,41 @@ class PgFigureBrowserTests(unittest.TestCase):
         self.assertEqual(len(self.created), 3)
         self.assertIs(self.browser.currentFigure, self.created[2])
         self.assertEqual(self.browser.currentIndex, 1)
+
+    def test_show_image_info_appends_dtype_and_dims_without_duplicating_on_reload(self):
+        self.browser.close()
+        self.browser = PgFigureBrowser(showImageInfo=True)
+        arrays = [
+            np.zeros((10, 20), dtype=np.int32),
+            np.zeros((3, 4, 3), dtype=np.uint8),
+        ]
+
+        def img_factory():
+            fig = PgFigure(title="img")
+            fig.plt.image(arrays.pop(0))
+            self.created.append(fig)
+            return fig
+
+        def empty_factory():
+            fig = PgFigure(title="empty")
+            self.created.append(fig)
+            return fig
+
+        self.browser.addFigure("map", img_factory)
+        self.browser.addFigure("empty", empty_factory)
+
+        self.assertEqual(self.browser.listWidget.item(0).text(), "map")
+        self.assertEqual(self.browser.listWidget.item(1).text(), "empty")
+
+        self.browser.selectFigure(0)
+        self.assertEqual(self.browser.listWidget.item(0).text(), "map (int32, 10 x 20)")
+        self.assertEqual(self.browser.entries[0].label, "map")
+
+        self.browser.reloadCurrent()
+        self.assertEqual(self.browser.listWidget.item(0).text(), "map (uint8, 3 x 4 x 3)")
+
+        self.browser.selectFigure(1)
+        self.assertEqual(self.browser.listWidget.item(1).text(), "empty")
 
 
 if __name__ == "__main__":
