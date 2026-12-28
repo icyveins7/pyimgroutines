@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import patch
 
 import shiboken6
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from pyimgroutines.plots import PgFigure, PgFigureBrowser, PgFigureEntry
@@ -263,6 +265,57 @@ class PgFigureBrowserTests(unittest.TestCase):
         self.assertFalse(shiboken6.isValid(first))
         self.assertTrue(shiboken6.isValid(second))
         self.assertIs(self.browser.currentFigure, second)
+
+    def test_showing_and_refocusing_browser_does_not_auto_open_first_figure(self):
+        self.add_figure("first")
+        self.add_figure("second")
+
+        self.browser.show()
+        self.browser.activateWindow()
+        self.browser.listWidget.setFocus()
+        QApplication.processEvents()
+
+        self.assertEqual(self.created, [])
+        self.assertEqual(self.browser.listWidget.currentRow(), -1)
+        self.assertIsNone(self.browser.currentFigure)
+
+    def test_closing_all_figures_and_refocusing_does_not_reopen_first_figure(self):
+        self.use_multi_mode()
+        self.add_figure("first")
+        self.add_figure("second")
+        self.browser.show()
+        QApplication.processEvents()
+
+        self.browser.selectFigure(0)
+        first = self.browser.currentFigure
+        self.browser.selectFigure(1)
+        second = self.browser.currentFigure
+
+        second.close()
+        QApplication.processEvents()
+        first.close()
+        QApplication.processEvents()
+
+        self.browser.activateWindow()
+        self.browser.listWidget.setFocus()
+        QApplication.processEvents()
+
+        self.assertEqual(len(self.created), 2)
+        self.assertEqual(self.browser.listWidget.currentRow(), -1)
+        self.assertIsNone(self.browser.currentFigure)
+
+        rect1 = self.browser.listWidget.visualItemRect(self.browser.listWidget.item(1))
+        QTest.mouseClick(
+            self.browser.listWidget.viewport(),
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            rect1.center(),
+        )
+        QApplication.processEvents()
+
+        self.assertEqual(len(self.created), 3)
+        self.assertIs(self.browser.currentFigure, self.created[2])
+        self.assertEqual(self.browser.currentIndex, 1)
 
 
 if __name__ == "__main__":

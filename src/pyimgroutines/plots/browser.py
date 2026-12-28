@@ -6,7 +6,7 @@ import tracemalloc
 
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QObject, QSignalBlocker, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QFocusEvent
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
@@ -43,6 +43,34 @@ class PgFigureEntry:
 
     label: str
     factory: FigureFactory
+
+
+class _FigureListWidget(QListWidget):
+    """
+    QListWidget that leaves currentRow unset when focused with no selection.
+
+    This subclass is necessary because Qt's QAbstractItemView::focusInEvent
+    unconditionally sets the current index to row 0 on focus-in when no row is
+    current, and offers no property or flag to disable that behavior. Without
+    overriding focusInEvent, showing the browser or returning focus to it after
+    closing open figures would emit currentRowChanged(0) and automatically
+    load the first figure.
+    """
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        # QAbstractItemView sets currentIndex to row 0 on focus-in when unset.
+        if self.currentRow() < 0:
+            listBlocker = QSignalBlocker(self)
+            selectionModel = self.selectionModel()
+            selectionBlocker = (
+                QSignalBlocker(selectionModel) if selectionModel is not None else None
+            )
+            super().focusInEvent(event)
+            self.setCurrentRow(-1)
+            del selectionBlocker
+            del listBlocker
+            return
+        super().focusInEvent(event)
 
 
 class PgFigureBrowser(QMainWindow):
@@ -109,7 +137,7 @@ class PgFigureBrowser(QMainWindow):
         self._currentIndex: int | None = None
 
         # The list drives lazy loading whenever the user changes its current row.
-        self._listWidget = QListWidget(self)
+        self._listWidget = _FigureListWidget(self)
         self._listWidget.currentRowChanged.connect(self._onCurrentRowChanged)
 
         # An explicit reload button also lets a failed or unchanged entry be retried.
